@@ -1,4 +1,4 @@
-# Bulk-import approved time off into Amazon Connect FCS from a CSV
+# Bulk-import approved time off into Connect FCS from a CSV
 
 > **Important:** This is sample code for demonstration and learning, and it is not intended for production use. It is provided as is, under the [MIT-0 License](LICENSE), without warranty or support. If you plan to use it with real data, we recommend reviewing and testing it first; see [Before you use this in production](#before-you-use-this-in-production).
 
