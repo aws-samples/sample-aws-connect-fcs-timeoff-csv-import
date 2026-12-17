@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+.venv/
+*.log
+packaged.yaml
+.env
+.env.*
+.DS_Store
+deploy.params
+
+# Local working notes: account ids and internal links. Never publish.
+TARGET-ENVIRONMENT.md
+BUILD-PROMPT.md

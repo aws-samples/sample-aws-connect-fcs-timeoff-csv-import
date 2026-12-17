@@ -1,0 +1,489 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Bulk-import approved time off into Amazon Connect Forecasting, Capacity Planning, and
+  Scheduling from a CSV uploaded to Amazon S3. Resolves users and time off activities from
+  the Amazon Connect analytics data lake with Amazon Athena, files each row with the
+  connect-scheduling CreateTimeOff API, and writes a results manifest and an errors file.
+  Sample code for non-production use; review and test before any production use.
+
+Metadata:
+  cfn-lint:
+    config:
+      # Code points at the local zip; scripts/deploy.sh runs `aws cloudformation package`.
+      ignore_checks: [W3002]
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Amazon Connect }
+        Parameters: [ConnectInstanceId, RuleFailureAction, OverrideAcknowledgement]
+      - Label: { default: Analytics data lake (Athena) }
+        Parameters: [DataLakeDatabaseName, DataLakeCatalogName, DataLakeSourceAccountId, DataLakeSourceDatabaseName, AthenaWorkGroupName, AthenaBytesScannedCutoff]
+      - Label: { default: Import behaviour }
+        Parameters: [Concurrency, PollDecisions, EnableLedger, LedgerRetentionDays]
+      - Label: { default: Operations }
+        Parameters: [EnableAlerts, AlertEmail, FileRetentionDays, LogRetentionDays]
+
+Parameters:
+  ConnectInstanceId:
+    Type: String
+    Description: Id (UUID) of the Amazon Connect instance to import time off into.
+    AllowedPattern: '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
+  RuleFailureAction:
+    Type: String
+    Default: REJECT
+    AllowedValues: [REJECT, OVERRIDE]
+    Description: >-
+      What Connect does when a balance or allowance rule fails. REJECT (default) rejects the
+      row and reports the code. OVERRIDE approves it past the failed rule (recorded as a
+      WARNING); overlaps are still rejected. Use OVERRIDE only deliberately, for leave that
+      is already approved in the source system.
+  OverrideAcknowledgement:
+    Type: String
+    Default: ''
+    Description: >-
+      Required only with RuleFailureAction OVERRIDE. Set to
+      OVERRIDE-APPROVES-PAST-FAILED-RULES to confirm that rows will be approved even when
+      balance or allowance rules fail.
+  DataLakeDatabaseName:
+    Type: String
+    Description: >-
+      AWS Glue database (in this account) that holds the resource links to the Connect data
+      lake tables, including users and shift_activities.
+    AllowedPattern: '^[a-z0-9_]{1,255}$'
+  DataLakeCatalogName:
+    Type: String
+    Default: AwsDataCatalog
+    Description: Athena data catalog that contains the database.
+  DataLakeSourceAccountId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[0-9]{12}$'
+    Description: >-
+      The catalog (account) id that the users and shift_activities resource links point at:
+      aws glue get-table --database-name <db> --name users --query Table.TargetTable.CatalogId.
+      Athena needs Glue read on the shared tables as well as on the links. scripts/deploy.sh
+      discovers it when left empty. Lake Formation grants still control data access.
+  DataLakeSourceDatabaseName:
+    Type: String
+    Default: connect_datalake
+    AllowedPattern: '^[a-z0-9_]{1,255}$'
+    Description: Database name of the shared tables in the source catalog (Table.TargetTable.DatabaseName).
+  AthenaWorkGroupName:
+    Type: String
+    Default: fcs-timeoff-import
+    AllowedPattern: '^[a-zA-Z0-9._-]{1,128}$'
+    Description: Name of the Athena workgroup this stack creates for the two lookup queries.
+  AthenaBytesScannedCutoff:
+    Type: Number
+    Default: 1073741824
+    MinValue: 10000000
+    Description: Per-query scan limit in bytes (cost guard). The two lookups scan small dimension tables.
+  Concurrency:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    MaxValue: 20
+    Description: Rows filed in parallel per import run. Lower it if you see sustained throttling.
+  PollDecisions:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Read each decision back with GetTimeOff, so rejections and their ValidationResults codes are reported.
+  EnableLedger:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Create a DynamoDB audit and idempotency ledger. With it, re-uploading a file retries
+      only rows that are not yet approved. Without it, re-uploads are still duplicate-free
+      (ClientToken) but every row is sent again.
+  LedgerRetentionDays:
+    Type: Number
+    Default: 400
+    MinValue: 1
+    MaxValue: 3650
+    Description: Days a ledger item is kept after its last update (DynamoDB TTL).
+  EnableAlerts:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Create an SNS topic that receives a summary when a run has errors or stops, and Lambda error alarms.
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email address subscribed to the alert topic (you must confirm the subscription).
+  FileRetentionDays:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    Description: Days uploaded CSVs, results and errors files are kept. They contain personal data; keep this short.
+  LogRetentionDays:
+    Type: Number
+    Default: 90
+    AllowedValues: [7, 14, 30, 60, 90, 120, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+    Description: CloudWatch Logs retention for the importer function.
+
+Rules:
+  # OVERRIDE approves leave past failed rules, and IAM cannot restrict RuleFailureAction
+  # (any principal allowed CreateTimeOff can send it). So switching it on must be explicit.
+  OverrideRequiresAcknowledgement:
+    RuleCondition: !Equals [!Ref RuleFailureAction, OVERRIDE]
+    Assertions:
+      - Assert: !Equals [!Ref OverrideAcknowledgement, OVERRIDE-APPROVES-PAST-FAILED-RULES]
+        AssertDescription: RuleFailureAction OVERRIDE requires OverrideAcknowledgement=OVERRIDE-APPROVES-PAST-FAILED-RULES.
+
+Conditions:
+  UseLedger: !Equals [!Ref EnableLedger, 'true']
+  UseAlerts: !Equals [!Ref EnableAlerts, 'true']
+  SubscribeEmail: !And [!Condition UseAlerts, !Not [!Equals [!Ref AlertEmail, '']]]
+  PollEnabled: !Equals [!Ref PollDecisions, 'true']
+  ReadSharedCatalog: !Not [!Equals [!Ref DataLakeSourceAccountId, '']]
+
+Resources:
+  # ------------------------------------------------------------------------------------------
+  # Storage. One private bucket: upload/ (input), results/, errors/, athena-results/.
+  # The name is derived from the stack id so the Lambda permission can name it before the
+  # bucket exists (S3 checks the permission when it saves the notification configuration).
+  # ------------------------------------------------------------------------------------------
+  ImportBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: ImporterInvokePermission
+    # Holds the import audit trail; never deleted with the stack. Empty and delete it yourself.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub
+        - 'fcs-timeoff-import-${AWS::AccountId}-${Suffix}'
+        - Suffix: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+            BucketKeyEnabled: true
+      VersioningConfiguration: { Status: Enabled }
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-import-files
+            Status: Enabled
+            ExpirationInDays: !Ref FileRetentionDays
+            NoncurrentVersionExpiration: { NoncurrentDays: 7 }
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 2 }
+          - Id: expire-athena-results
+            Status: Enabled
+            Prefix: athena-results/
+            ExpirationInDays: 7
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt ImporterFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - { Name: prefix, Value: upload/ }
+                  - { Name: suffix, Value: .csv }
+
+  ImportBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ImportBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt ImportBucket.Arn, !Sub '${ImportBucket.Arn}/*']
+            Condition: { Bool: { 'aws:SecureTransport': 'false' } }
+          - Sid: DenyOutdatedTls
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt ImportBucket.Arn, !Sub '${ImportBucket.Arn}/*']
+            Condition: { NumericLessThan: { 's3:TlsVersion': '1.2' } }
+
+  # ------------------------------------------------------------------------------------------
+  # Optional audit / idempotency ledger.
+  # ------------------------------------------------------------------------------------------
+  LedgerTable:
+    Type: AWS::DynamoDB::Table
+    Condition: UseLedger
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{ AttributeName: rowKey, AttributeType: S }]
+      KeySchema: [{ AttributeName: rowKey, KeyType: HASH }]
+      SSESpecification: { SSEEnabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      TimeToLiveSpecification: { AttributeName: expiresAt, Enabled: true }
+      DeletionProtectionEnabled: true
+
+  # ------------------------------------------------------------------------------------------
+  # Athena workgroup for the two lookup queries. Enforced settings: results in this stack's
+  # bucket, encrypted, with a per-query scan limit.
+  # ------------------------------------------------------------------------------------------
+  LookupWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Ref AthenaWorkGroupName
+      Description: Data lake lookups for the FCS time off CSV importer.
+      RecursiveDeleteOption: true
+      WorkGroupConfiguration:
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        BytesScannedCutoffPerQuery: !Ref AthenaBytesScannedCutoff
+        ResultConfiguration:
+          OutputLocation: !Sub 's3://${ImportBucket}/athena-results/'
+          ExpectedBucketOwner: !Ref AWS::AccountId
+          EncryptionConfiguration: { EncryptionOption: SSE_S3 }
+
+  # ------------------------------------------------------------------------------------------
+  # Optional alerts.
+  # ------------------------------------------------------------------------------------------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: UseAlerts
+    Properties:
+      DisplayName: FCS time off import alerts
+      KmsMasterKeyId: alias/aws/sns
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: UseAlerts
+    Properties:
+      Topics: [!Ref AlertTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition: { Bool: { 'aws:SecureTransport': 'false' } }
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal: { Service: cloudwatch.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref AlertTopic
+            Condition: { StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId } }
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: SubscribeEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # ------------------------------------------------------------------------------------------
+  # Importer function and its least-privilege role.
+  # ------------------------------------------------------------------------------------------
+  ImporterLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: !Ref LogRetentionDays
+
+  # IAM cannot see RuleFailureAction: any principal allowed connect:CreateTimeOff could send
+  # OVERRIDE. This role is used only by the importer, whose code sends the value of the
+  # RuleFailureAction parameter and nothing else. Do not attach it to anything else, and
+  # restrict who can update this stack or the function configuration (see README).
+  ImporterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: FCS time off CSV importer. Reads uploads, queries the data lake, files time off.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { 'aws:SourceAccount': !Ref AWS::AccountId } }
+      Policies:
+        - PolicyName: importer
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ImporterLogs.Arn
+              - Sid: ReadUploads
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3:::fcs-timeoff-import-${AWS::AccountId}-${Suffix}/upload/*'
+                  - Suffix: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
+              - Sid: WriteReports
+                Effect: Allow
+                Action: [s3:PutObject, s3:AbortMultipartUpload]
+                Resource:
+                  - !Sub
+                    - 'arn:${AWS::Partition}:s3:::fcs-timeoff-import-${AWS::AccountId}-${Suffix}/results/*'
+                    - Suffix: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
+                  - !Sub
+                    - 'arn:${AWS::Partition}:s3:::fcs-timeoff-import-${AWS::AccountId}-${Suffix}/errors/*'
+                    - Suffix: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
+              # Athena writes query results as the caller, so the caller needs these.
+              - Sid: AthenaResultsObjects
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3:::fcs-timeoff-import-${AWS::AccountId}-${Suffix}/athena-results/*'
+                  - Suffix: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
+              - Sid: AthenaResultsBucket
+                Effect: Allow
+                Action: [s3:GetBucketLocation, s3:ListBucket, s3:ListBucketMultipartUploads]
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3:::fcs-timeoff-import-${AWS::AccountId}-${Suffix}'
+                  - Suffix: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
+              - Sid: AthenaQueries
+                Effect: Allow
+                Action: [athena:StartQueryExecution, athena:GetQueryExecution, athena:GetQueryResults]
+                Resource: !Sub 'arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${AthenaWorkGroupName}'
+              - Sid: DataLakeCatalogRead
+                Effect: Allow
+                Action: [glue:GetDatabase, glue:GetTable, glue:GetTables, glue:GetPartition, glue:GetPartitions]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${DataLakeDatabaseName}'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${DataLakeDatabaseName}/*'
+              # Without this, Athena fails on a resource link with "StorageDescriptor is null",
+              # which looks like a schema fault but is missing IAM on the target catalog.
+              - !If
+                - ReadSharedCatalog
+                - Sid: SharedDataLakeCatalogRead
+                  Effect: Allow
+                  Action: [glue:GetDatabase, glue:GetTable, glue:GetTables, glue:GetPartition, glue:GetPartitions]
+                  Resource:
+                    - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${DataLakeSourceAccountId}:catalog'
+                    - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${DataLakeSourceAccountId}:database/${DataLakeSourceDatabaseName}'
+                    - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${DataLakeSourceAccountId}:table/${DataLakeSourceDatabaseName}/*'
+                - !Ref AWS::NoValue
+              # Lake Formation vends credentials for the shared tables. The action has no
+              # resource-level scoping; what the role may read is set by the Lake Formation
+              # grants (DESCRIBE on the two resource links, SELECT on their targets).
+              - Sid: LakeFormationDataAccess
+                Effect: Allow
+                Action: lakeformation:GetDataAccess
+                Resource: '*'
+              - Sid: FileTimeOff
+                Effect: Allow
+                Action: !If [PollEnabled, [connect:CreateTimeOff, connect:GetTimeOff], [connect:CreateTimeOff]]
+                Resource: !Sub 'arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}/agent/*'
+              - !If
+                - UseLedger
+                - Sid: Ledger
+                  Effect: Allow
+                  Action: [dynamodb:GetItem, dynamodb:PutItem]
+                  Resource: !GetAtt LedgerTable.Arn
+                - !Ref AWS::NoValue
+              - !If
+                - UseAlerts
+                - Sid: Alerts
+                  Effect: Allow
+                  Action: sns:Publish
+                  Resource: !Ref AlertTopic
+                - !Ref AWS::NoValue
+
+  ImporterFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Imports approved time off from upload/*.csv into Amazon Connect FCS.
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      Handler: index.handler
+      Code: ../dist/import-csv.zip
+      MemorySize: 1024
+      # The importer checks its remaining time and stops starting rows well before this, so a
+      # very large file ends with a STOPPED summary and resumes on re-upload (with the ledger).
+      Timeout: 900
+      Role: !GetAtt ImporterRole.Arn
+      LoggingConfig: { LogGroup: !Ref ImporterLogs, LogFormat: Text }
+      Environment:
+        Variables:
+          INSTANCE_ID: !Ref ConnectInstanceId
+          IMPORT_BUCKET: !Sub
+            - 'fcs-timeoff-import-${AWS::AccountId}-${Suffix}'
+            - Suffix: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
+          BUCKET_OWNER_ACCOUNT_ID: !Ref AWS::AccountId
+          ATHENA_WORKGROUP: !Ref AthenaWorkGroupName
+          DATA_LAKE_DATABASE: !Ref DataLakeDatabaseName
+          DATA_LAKE_CATALOG: !Ref DataLakeCatalogName
+          RULE_FAILURE_ACTION: !Ref RuleFailureAction
+          CONCURRENCY: !Ref Concurrency
+          POLL_DECISIONS: !Ref PollDecisions
+          LEDGER_TABLE: !If [UseLedger, !Ref LedgerTable, '']
+          LEDGER_RETENTION_DAYS: !Ref LedgerRetentionDays
+          ALERT_TOPIC_ARN: !If [UseAlerts, !Ref AlertTopic, '']
+          NODE_OPTIONS: --enable-source-maps
+
+  # S3 invokes the function asynchronously. One retry covers a transient failure before the
+  # run starts; the run itself is idempotent, so a retry never duplicates time off.
+  ImporterInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref ImporterFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 1
+      MaximumEventAgeInSeconds: 3600
+      DestinationConfig: !If
+        - UseAlerts
+        - OnFailure: { Destination: !Ref AlertTopic }
+        - !Ref AWS::NoValue
+
+  ImporterInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt ImporterFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub
+        - 'arn:${AWS::Partition}:s3:::fcs-timeoff-import-${AWS::AccountId}-${Suffix}'
+        - Suffix: !Select [0, !Split ['-', !Select [2, !Split ['/', !Ref AWS::StackId]]]]
+
+  ImporterErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseAlerts
+    Properties:
+      AlarmDescription: The time off importer function failed (configuration, S3 read, or a crash).
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref ImporterFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+Outputs:
+  ImportBucketName:
+    Description: Bucket for uploads (upload/), results (results/) and errors (errors/).
+    Value: !Ref ImportBucket
+  UploadLocation:
+    Description: Upload CSV files here to start an import.
+    Value: !Sub 's3://${ImportBucket}/upload/'
+  ImporterFunctionName:
+    Value: !Ref ImporterFunction
+  ImporterRoleArn:
+    Description: Grant this role Lake Formation DESCRIBE on the users and shift_activities resource links and SELECT on their targets.
+    Value: !GetAtt ImporterRole.Arn
+  AthenaWorkGroup:
+    Value: !Ref LookupWorkGroup
+  LedgerTableName:
+    Condition: UseLedger
+    Value: !Ref LedgerTable
+  AlertTopicArn:
+    Condition: UseAlerts
+    Value: !Ref AlertTopic
+  RuleFailureAction:
+    Value: !Ref RuleFailureAction

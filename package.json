@@ -1,0 +1,40 @@
+{
+  "name": "connect-fcs-timeoff-csv-import",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bulk-import approved, future-dated time off into Amazon Connect Forecasting, Capacity Planning, and Scheduling from a CSV dropped in Amazon S3.",
+  "license": "MIT-0",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint:cfn": "bash scripts/lint-cfn.sh",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "deploy": "bash scripts/deploy.sh"
+  },
+  "dependencies": {
+    "@aws-sdk/client-athena": "^3.1191.0",
+    "@aws-sdk/client-connectscheduling": "^3.1191.0",
+    "@aws-sdk/client-dynamodb": "^3.1191.0",
+    "@aws-sdk/client-s3": "^3.1191.0",
+    "@aws-sdk/client-sns": "^3.1191.0",
+    "@aws-sdk/lib-dynamodb": "^3.1191.0",
+    "@aws-sdk/lib-storage": "^3.1191.0",
+    "csv-parse": "^7.0.3"
+  },
+  "devDependencies": {
+    "@smithy/util-stream": "^4.8.2",
+    "@types/aws-lambda": "^8.10.165",
+    "@types/node": "^22.20.8",
+    "@vitest/coverage-v8": "^5.1.2",
+    "archiver": "^8.0.0",
+    "aws-sdk-client-mock": "^4.1.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

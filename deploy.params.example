@@ -1,0 +1,14 @@
+# Copy to deploy.params and fill in. One Key=Value per line, no spaces around "=".
+# No secrets: the importer authenticates with its IAM role (SigV4) only.
+ConnectInstanceId=00000000-0000-0000-0000-000000000000
+# Glue database holding the resource links to the Connect data lake tables (users, shift_activities).
+DataLakeDatabaseName=connect_datalake
+# Optional: the account that shared the data lake tables (owner shown in Lake Formation).
+DataLakeSourceAccountId=
+# REJECT (default) reports rule failures. OVERRIDE approves past them; it also needs
+# OverrideAcknowledgement=OVERRIDE-APPROVES-PAST-FAILED-RULES. Read the README first.
+RuleFailureAction=REJECT
+Concurrency=5
+EnableLedger=true
+EnableAlerts=true
+AlertEmail=

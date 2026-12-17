@@ -1,0 +1,13 @@
+agent_username,timeoff_activity_name,start_time,end_time,description,client_token
+jsmith,Vacation,2027-03-01T00:00:00-05:00,2027-03-06T00:00:00-05:00,Migrated from legacy WFM,
+jsmith,Vacation,2027-04-12T09:00:00-05:00,2027-04-12T13:00:00-05:00,Migrated from legacy WFM - half day,
+mgarcia,Vacation,2027-03-15T00:00:00Z,2027-03-20T00:00:00Z,Migrated from legacy WFM,hr-absence-100231
+mgarcia,Sick Leave,2027-05-03T08:00:00Z,2027-05-03T16:00:00Z,Planned procedure,
+akhan,Vacation,2027-02-08T00:00:00+05:30,2027-02-13T00:00:00+05:30,Migrated from legacy WFM,
+lchen,Vacation,2027-06-01T00:00:00+10:00,2027-06-15T00:00:00+10:00,Migrated from legacy WFM,
+not.a.real.agent,Vacation,2027-03-01T09:00:00Z,2027-03-01T17:00:00Z,Bad row: unknown user,
+jsmith,Gardening Leave,2027-03-10T09:00:00Z,2027-03-10T17:00:00Z,Bad row: unknown activity,
+akhan,Vacation,2027-02-30T09:00:00Z,2027-03-01T17:00:00Z,Bad row: impossible date,
+lchen,Vacation,2027-07-01T09:00:00,2027-07-01T17:00:00,Bad row: no UTC offset,
+mgarcia,Vacation,2027-08-02T17:00:00Z,2027-08-02T09:00:00Z,Bad row: end before start,
+jsmith,Vacation,2027-03-03T00:00:00-05:00,2027-03-04T00:00:00-05:00,Bad row: overlaps row 1,
