@@ -8,8 +8,9 @@
  *   GET  /scheduling/instances/{InstanceId}/users/{UserId}/timeoffs/{TimeOffId}  (GetTimeOff)
  *
  * ApprovalType is fixed to AUTOMATIC: Connect evaluates balances, allowances and overlaps and
- * decides at once, which is what a migration of already-approved leave needs (AWAIT_APPROVAL
- * would park thousands of rows waiting for a supervisor).
+ * decides in the background, usually within seconds. That is what a migration of
+ * already-approved leave needs (AWAIT_APPROVAL would park thousands of rows waiting for a
+ * supervisor).
  *
  * RuleFailureAction is REJECT unless the stack was deployed with OVERRIDE deliberately
  * (see infrastructure/timeoff-csv-import.yaml). In the GA contract:
@@ -31,6 +32,7 @@ import {
   type GetTimeOffResponse,
 } from '@aws-sdk/client-connectscheduling';
 import { log } from './logger.js';
+import type { RateLimiter } from './rate-limiter.js';
 import { DEFAULT_RETRY, isThrottle, realDeps, withRetry, type RetryDeps, type RetryPolicy, type ThrottleGate } from './retry.js';
 
 export const APPROVAL_TYPE = 'AUTOMATIC' as const;
@@ -87,15 +89,25 @@ export function createSchedulingApi(client = new ConnectSchedulingClient({ maxAt
 }
 
 export interface PollPolicy {
-  /** Waits before each GetTimeOff after the first; its length caps the number of polls. */
+  /** Wait before each GetTimeOff, including the first; its length caps the number of reads. */
   delaysMs: number[];
-  /** Total time spent polling one row, including waits. */
+  /** Most time one row spends in poll waits. Waiting for a rate-limit turn is not counted. */
   budgetMs: number;
 }
 
-// Up to 6 reads within 15 s. AUTOMATIC requests normally leave PENDING within a second or
-// two; a row still PENDING after that is reported as PENDING and re-checked by the next run.
-export const DEFAULT_POLL: PollPolicy = { delaysMs: [500, 1_000, 2_000, 3_000, 4_000], budgetMs: 15_000 };
+// The importer files a row, frees its slot, and reads the decision once, 90 s after the
+// create (DecisionReadDelaySeconds). GetTimeOff has its own 2/s quota, so these reads run
+// alongside the creates instead of after them. Rows still PENDING are read once more in a
+// final pass after every create (see importer.ts); after that they are reported PENDING and
+// the next run reads them again by id. Connect decides in the background: at about 0.75
+// creates a second most decisions took seconds, at a steady 2 a second they took minutes.
+export const readPolicy = (delayMs: number): PollPolicy => ({ delaysMs: [delayMs], budgetMs: delayMs });
+export const DEFAULT_POLL: PollPolicy = readPolicy(90_000);
+
+/** Thrown when a read would start after CallOptions.deadline. */
+export class ReadDeadlineError extends Error {
+  override name = 'LambdaTimeBudget';
+}
 
 export interface ValidationResult {
   code: string;
@@ -104,51 +116,121 @@ export interface ValidationResult {
 
 export interface Decision {
   timeOffId: string;
-  /** APPROVED | REJECTED | PENDING from GetTimeOff, or SUBMITTED when polling is off. */
+  /**
+   * APPROVED | REJECTED | CANCELLED | PENDING from GetTimeOff, or SUBMITTED when the request
+   * was created but its decision was not read (polling off, or GetTimeOff failed).
+   */
   status: string;
   validationResults: ValidationResult[];
+  /** Why the decision was not read, when GetTimeOff failed after a successful create. */
+  readError?: string;
+}
+
+export interface CallOptions {
+  retry?: RetryPolicy;
+  poll?: PollPolicy | null;
+  deps?: RetryDeps;
+  gate?: ThrottleGate;
+  /** Per-operation client-side rate limits (see rate-limiter.ts). */
+  limits?: { create?: RateLimiter; get?: RateLimiter };
+  /** No GetTimeOff starts after this time (deps.now() clock), so the run can still write its files. */
+  deadline?: number;
+}
+
+function retryLogger(gate: ThrottleGate | undefined, operation: string) {
+  return (attempt: number, delayMs: number, error: unknown) => {
+    // A throttle slows the whole run, not just this row (see ThrottleGate).
+    if (isThrottle(error)) gate?.hold(delayMs);
+    log.warn('Retrying connect-scheduling call', { operation, attempt, delayMs, error: (error as Error).name });
+  };
+}
+
+/**
+ * Read a known time off until Connect has decided it, within the poll policy. Errors are not
+ * caught here: the caller decides what a failed read means.
+ */
+export async function awaitDecision(api: SchedulingApi, ref: TimeOffRef, options: CallOptions = {}): Promise<Decision> {
+  const retry = options.retry ?? DEFAULT_RETRY;
+  const poll = options.poll ?? DEFAULT_POLL;
+  const deps = options.deps ?? realDeps;
+  const deadline = options.deadline ?? Number.POSITIVE_INFINITY;
+  const read = () =>
+    withRetry(
+      async () => {
+        // A read whose rate-limit turn would come after the deadline gives up at once.
+        const allowed = deps.now() <= deadline && (await (options.limits?.get?.acquire(deadline) ?? true));
+        if (!allowed) throw new ReadDeadlineError('No time left to read the decision.');
+        return api.getTimeOff(ref);
+      },
+      retry,
+      deps,
+      retryLogger(options.gate, 'GetTimeOff'),
+    );
+
+  let waited = 0;
+  let latest: GetTimeOffResponse | undefined;
+  for (const delayMs of poll.delaysMs) {
+    if (latest && latest.Status !== 'PENDING') break;
+    if (waited + delayMs > poll.budgetMs) break;
+    if (deps.now() + delayMs > deadline) break;
+    await deps.sleep(delayMs);
+    waited += delayMs;
+    try {
+      latest = await read();
+    } catch (error) {
+      // Out of time after an earlier read: report what that read said.
+      if (error instanceof ReadDeadlineError && latest) break;
+      throw error;
+    }
+  }
+  latest ??= await read();
+  return {
+    timeOffId: ref.timeOffId,
+    status: latest.Status ?? 'PENDING',
+    validationResults: (latest.ValidationResults ?? []).map((r) => ({ code: String(r.Code), severity: String(r.Severity) })),
+  };
+}
+
+/** CreateTimeOff with retries and the create rate limit. Returns the TimeOffId or throws. */
+export function fileTimeOff(api: SchedulingApi, input: CreateTimeOffInput, options: CallOptions = {}): Promise<string> {
+  // Retrying CreateTimeOff is safe because the ClientToken makes it idempotent.
+  return withRetry(
+    async () => {
+      await options.limits?.create?.acquire();
+      return api.createTimeOff(input);
+    },
+    options.retry ?? DEFAULT_RETRY,
+    options.deps ?? realDeps,
+    retryLogger(options.gate, 'CreateTimeOff'),
+  );
+}
+
+/**
+ * Read a decision without throwing. The time off exists, so a failed GetTimeOff leaves the row
+ * SUBMITTED with its id (and the next run reads the decision by id) instead of FAILED without one.
+ */
+export async function readDecision(api: SchedulingApi, ref: TimeOffRef, options: CallOptions = {}): Promise<Decision> {
+  try {
+    return await awaitDecision(api, ref, options);
+  } catch (error) {
+    const readError = describeApiError(error).code;
+    log.warn('Time off created but its decision could not be read', { error: readError });
+    return { timeOffId: ref.timeOffId, status: 'SUBMITTED', validationResults: [], readError };
+  }
 }
 
 /**
  * Create the time off, then (optionally) read it back until Connect has decided it.
  *
- * Why poll: CreateTimeOff returns only an id. A rejection - and its ValidationResults code,
- * which is what the errors file must carry - is only visible through GetTimeOff. Polling is
- * bounded in count and wall-clock time; a row that is still PENDING is reported as such.
+ * Why read at all: CreateTimeOff returns only an id. A rejection - and its ValidationResults
+ * code, which is what the errors file must carry - is only visible through GetTimeOff.
+ * A failed CreateTimeOff throws; a failed GetTimeOff does not (see readDecision).
  */
-export async function fileAndAwaitDecision(
-  api: SchedulingApi,
-  input: CreateTimeOffInput,
-  options: { retry?: RetryPolicy; poll?: PollPolicy | null; deps?: RetryDeps; gate?: ThrottleGate } = {},
-): Promise<Decision> {
-  const retry = options.retry ?? DEFAULT_RETRY;
+export async function fileAndAwaitDecision(api: SchedulingApi, input: CreateTimeOffInput, options: CallOptions = {}): Promise<Decision> {
   const poll = options.poll === undefined ? DEFAULT_POLL : options.poll;
-  const deps = options.deps ?? realDeps;
-  const onRetry = (operation: string) => (attempt: number, delayMs: number, error: unknown) => {
-    // A throttle slows the whole run, not just this row (see ThrottleGate).
-    if (isThrottle(error)) options.gate?.hold(delayMs);
-    log.warn('Retrying connect-scheduling call', { operation, attempt, delayMs, error: (error as Error).name });
-  };
-
-  // Retrying CreateTimeOff is safe because the ClientToken makes it idempotent.
-  const timeOffId = await withRetry(() => api.createTimeOff(input), retry, deps, onRetry('CreateTimeOff'));
+  const timeOffId = await fileTimeOff(api, input, options);
   if (!poll) return { timeOffId, status: 'SUBMITTED', validationResults: [] };
-
-  const ref = { instanceId: input.instanceId, userId: input.userId, timeOffId };
-  const started = deps.now();
-  let latest = await withRetry(() => api.getTimeOff(ref), retry, deps, onRetry('GetTimeOff'));
-  for (const delayMs of poll.delaysMs) {
-    if (latest.Status !== 'PENDING') break;
-    if (deps.now() - started + delayMs > poll.budgetMs) break;
-    await deps.sleep(delayMs);
-    latest = await withRetry(() => api.getTimeOff(ref), retry, deps, onRetry('GetTimeOff'));
-  }
-
-  return {
-    timeOffId,
-    status: latest.Status ?? 'PENDING',
-    validationResults: (latest.ValidationResults ?? []).map((r) => ({ code: String(r.Code), severity: String(r.Severity) })),
-  };
+  return readDecision(api, { instanceId: input.instanceId, userId: input.userId, timeOffId }, { ...options, poll });
 }
 
 /** A short, stable description of an API error for the errors file: name, Reason, fields. */

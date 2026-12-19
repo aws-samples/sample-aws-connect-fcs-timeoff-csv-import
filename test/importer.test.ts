@@ -377,6 +377,157 @@ describe('throttling', () => {
 });
 
 describe('decision polling', () => {
+  it('a throttled GetTimeOff after a successful create reports SUBMITTED with the id, not FAILED', async () => {
+    const api = new FakeScheduling();
+    const ledger = new FakeLedger();
+    // Enough throttles to use up every retry of the first read (maxAttempts 5).
+    api.getErrors = Array.from({ length: 5 }, () => serviceError('ThrottlingException', { RetryAfterSeconds: 1 }));
+    const first = await run(validLines(1), deps({ api, ledger }));
+    expect(first.errors).toEqual([]);
+    expect(first.results[0]).toMatchObject({ status: 'SUBMITTED', time_off_id: expect.stringMatching(/.+/), note: expect.stringContaining('DECISION_NOT_READ: ThrottlingException') });
+    expect(first.summary.counts).toMatchObject({ submitted: 1, failed: 0 });
+    expect([...ledger.items.values()][0]).toMatchObject({ status: 'SUBMITTED', timeOffId: first.results[0]!.time_off_id });
+
+    // The next run reads the decision by id, without another CreateTimeOff.
+    const second = await run(validLines(1), deps({ api, ledger }));
+    expect(api.creates).toHaveLength(1);
+    expect(second.results[0]).toMatchObject({ status: 'APPROVED', time_off_id: first.results[0]!.time_off_id });
+  });
+
+  it('keeps CreateTimeOff and GetTimeOff each under the 2 per second account quota', async () => {
+    vi.useFakeTimers();
+    try {
+      const api = new FakeScheduling();
+      api.pendingReads = 0;
+      const calls: Record<string, number[]> = { create: [], get: [] };
+      const create = api.createTimeOff.bind(api);
+      const get = api.getTimeOff.bind(api);
+      api.createTimeOff = async (input) => (calls.create!.push(Date.now()), create(input));
+      api.getTimeOff = async (ref) => (calls.get!.push(Date.now()), get(ref));
+      const timing = { now: () => Date.now(), random: () => 0.5, sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) };
+      const pending = run(validLines(30), deps({ api, timing }), new FakeAthena(), { concurrency: 10, poll: { delaysMs: [2_000, 3_000, 5_000], budgetMs: 15_000 } });
+      await vi.runAllTimersAsync();
+      const { summary } = await pending;
+      expect(summary.counts).toMatchObject({ rows: 30, approved: 30 });
+
+      for (const times of Object.values(calls)) {
+        expect(times).toHaveLength(30);
+        // Never more than 2 calls in any 1 s window (bucket of 2, refilled at 2/s).
+        for (const t of times) expect(times.filter((u) => u >= t && u < t + 1_000).length).toBeLessThanOrEqual(2);
+        // And at most 2 per second overall.
+        expect((times.length - 2) / ((times.at(-1)! - times[0]!) / 1_000)).toBeLessThanOrEqual(2);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reads each decision 90 s after its create, alongside the creates, without holding a pool slot', async () => {
+    vi.useFakeTimers();
+    try {
+      const api = new FakeScheduling();
+      api.pendingReads = 0;
+      const createdAt = new Map<string, number>();
+      const readAt = new Map<string, number>();
+      const create = api.createTimeOff.bind(api);
+      const get = api.getTimeOff.bind(api);
+      api.createTimeOff = async (input) => {
+        const id = await create(input);
+        createdAt.set(id, Date.now());
+        return id;
+      };
+      api.getTimeOff = async (ref) => (readAt.set(ref.timeOffId, Date.now()), get(ref));
+      const ledger = new FakeLedger();
+      const timing = { now: () => Date.now(), random: () => 0.5, sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) };
+      const start = Date.now();
+      const pending = run(validLines(100), deps({ api, ledger, timing }), new FakeAthena(), { concurrency: 5, poll: { delaysMs: [90_000], budgetMs: 90_000 } });
+      await vi.runAllTimersAsync();
+      const { summary } = await pending;
+
+      expect(summary.counts).toMatchObject({ rows: 100, approved: 100, pending: 0 });
+      for (const [id, created] of createdAt) expect(readAt.get(id)! - created).toBeGreaterThanOrEqual(90_000);
+      // 100 creates at 2/s take about 50 s; waiting reads do not slow them down.
+      const creates = [...createdAt.values()];
+      expect(Math.max(...creates) - start).toBeLessThan(55_000);
+      // The run takes the creates plus one delay, not a delay per row.
+      expect(Date.now() - start).toBeLessThan(55_000 + 90_000 + 5_000);
+      expect([...ledger.items.values()].every((e) => e.status === 'APPROVED' && e.timeOffId)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reads rows still PENDING once more after every create, then reports PENDING', async () => {
+    const api = new FakeScheduling();
+    api.pendingReads = 1; // each time off is PENDING on its first read, decided on the second
+    const reads: string[] = [];
+    const get = api.getTimeOff.bind(api);
+    let lastCreateAt = -1;
+    const create = api.createTimeOff.bind(api);
+    api.createTimeOff = async (input) => ((lastCreateAt = reads.length), create(input));
+    api.getTimeOff = async (ref) => (reads.push(ref.timeOffId), get(ref));
+    const { summary } = await run(validLines(4), deps({ api }), new FakeAthena(), { concurrency: 1, poll: { delaysMs: [200], budgetMs: 200 } });
+    expect(summary.counts).toMatchObject({ approved: 4, pending: 0 });
+    // Two reads per row; the second reads all come after the last create.
+    expect(reads).toHaveLength(8);
+    expect(reads.length - lastCreateAt).toBeGreaterThanOrEqual(4);
+
+    api.pendingReads = 5; // still deciding after both reads
+    const later = await run(validLines(2, 10), deps({ api }), new FakeAthena(), { poll: { delaysMs: [200], budgetMs: 200 } });
+    expect(later.summary.counts).toMatchObject({ pending: 2 });
+    expect(later.results.every((r) => r.status === 'PENDING' && r.note?.includes('STILL_PENDING'))).toBe(true);
+  });
+
+  it('starts no read within 30 s of the Lambda timeout and still writes every row with its id', async () => {
+    const api = new FakeScheduling();
+    let reads = 0;
+    const get = api.getTimeOff.bind(api);
+    api.getTimeOff = async (ref) => (reads++, get(ref));
+    const ledger = new FakeLedger();
+    // 20 s left: the read deadline (30 s before the timeout) has already passed.
+    const d = deps({ api, ledger, remainingMs: () => 20_000, safetyMarginMs: 0 });
+    const { results, summary } = await run(validLines(3), d, new FakeAthena(), { poll: { delaysMs: [200], budgetMs: 200 } });
+    expect(summary.outcome).toBe('COMPLETED');
+    expect(reads).toBe(0);
+    expect(results).toHaveLength(3);
+    expect(results.every((r) => r.status === 'SUBMITTED' && r.time_off_id && r.note?.includes('DECISION_NOT_READ: LambdaTimeBudget'))).toBe(true);
+    expect([...ledger.items.values()].every((e) => e.status === 'SUBMITTED' && e.timeOffId)).toBe(true);
+  });
+
+  it('finishes within the time budget when a long re-read queue meets the deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const api = new FakeScheduling();
+      api.pendingReads = 10; // Connect is slow: every row is still PENDING at both reads
+      const timing = { now: () => Date.now(), random: () => 0.5, sleep: (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) };
+      const start = Date.now();
+      // 150 s left: reads stop at 120 s. 200 creates take 100 s, so the final pass of 200
+      // re-reads (another 100 s at 2/s) cannot finish and must give up at the deadline.
+      const d = deps({ api, timing, remainingMs: () => start + 150_000 - Date.now(), safetyMarginMs: 0 });
+      const pending = run(validLines(200), d, new FakeAthena(), { concurrency: 5, poll: { delaysMs: [10_000], budgetMs: 10_000 } });
+      await vi.runAllTimersAsync();
+      const { results, summary } = await pending;
+
+      expect(Date.now() - start).toBeLessThanOrEqual(121_000);
+      expect(summary.outcome).toBe('COMPLETED');
+      expect(results).toHaveLength(200);
+      expect(results.every((r) => r.time_off_id && (r.status === 'PENDING' || r.status === 'SUBMITTED'))).toBe(true);
+      expect(results.some((r) => r.note?.includes('DECISION_NOT_READ: LambdaTimeBudget'))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('records the TimeOffId as SUBMITTED before the read, so a run cut short can be resumed by id', async () => {
+    const api = new FakeScheduling();
+    const ledger = new FakeLedger();
+    const statuses: string[] = [];
+    const put = ledger.put.bind(ledger);
+    ledger.put = async (entry) => (statuses.push(entry.status), put(entry));
+    await run(validLines(1), deps({ api, ledger }));
+    expect(statuses).toEqual(['SUBMITTED', 'APPROVED']);
+  });
+
   it('reports a still-PENDING row as PENDING (not an error) and a re-run reads the decision', async () => {
     const api = new FakeScheduling();
     api.pendingReads = 50;
@@ -387,9 +538,12 @@ describe('decision polling', () => {
 
     api.pendingReads = 0;
     const tokenBefore = api.creates[0]!.clientToken;
-    // Reads already consumed on the stored request: make the next read decide.
-    const second = await run(validLines(1), deps({ api, ledger }), new FakeAthena(), { poll: { delaysMs: Array(60).fill(10), budgetMs: 10_000 } });
-    expect(api.creates[1]!.clientToken).toBe(tokenBefore);
+    // The stored request decides after its remaining reads; allow enough reads (each waits
+    // its turn under the 2 per second limit) for the second run to see the decision.
+    const second = await run(validLines(1), deps({ api, ledger }), new FakeAthena(), { poll: { delaysMs: Array(60).fill(10), budgetMs: 60_000 } });
+    // The second run reads the known time off by id; it does not call CreateTimeOff again.
+    expect(api.creates).toHaveLength(1);
+    expect(api.creates[0]!.clientToken).toBe(tokenBefore);
     expect(second.results[0]).toMatchObject({ status: 'APPROVED' });
     expect(api.distinctTimeOffs).toBe(1);
   });

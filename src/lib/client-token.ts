@@ -1,9 +1,10 @@
 /**
  * Row-level idempotency.
  *
- * Every CreateTimeOff carries a ClientToken that is stable across re-runs of the same file,
- * so uploading the file again (normal during a migration dry run) creates no duplicates: the
- * API returns the first request's TimeOffId for a repeated token.
+ * Every CreateTimeOff carries a ClientToken that is stable across re-runs of the same file.
+ * For a repeated token the API returns the first request's TimeOffId instead of creating
+ * another, but it remembers tokens only for a limited time. Retries within a run and quick
+ * re-uploads rely on it; later re-uploads rely on the ledger (ledger.ts).
  *
  * The token is the CSV's client_token when the source system supplies one, otherwise a
  * SHA-256 of the exact request body - instance, resolved user, resolved activity, window,

@@ -4,8 +4,9 @@
  * ClientToken alone already prevents duplicates. The ledger adds two things a migration
  * needs:
  *   1. Re-runs retry ONLY what still needs work. A row the ledger records as APPROVED is
- *      skipped without calling the API; a row that errored, is PENDING, or was REJECTED is
- *      sent again.
+ *      skipped without calling the API; a PENDING or SUBMITTED row is read back by its id;
+ *      a row that errored before it got an id, or was REJECTED, is sent again.
+ *      It also outlasts the API's ClientToken memory, which is limited in time.
  *   2. An audit trail: which file and row created which TimeOffId, with which outcome.
  *
  * The ledger records what the importer observed. If someone later cancels an imported time
@@ -65,6 +66,7 @@ export function createDynamoLedger(tableName: string, retentionDays: number, cli
 export type Plan =
   | { action: 'skip'; entry: LedgerEntry }
   | { action: 'submit'; generation: number }
+  | { action: 'read'; entry: LedgerEntry & { timeOffId: string } }
   | { action: 'conflict'; entry: LedgerEntry };
 
 export function planRow(previous: LedgerEntry | undefined, requestHash?: string): Plan {
@@ -79,7 +81,13 @@ export function planRow(previous: LedgerEntry | undefined, requestHash?: string)
   // A decided rejection is final for that token; a new generation gets a fresh evaluation
   // (for example after the balance was topped up or the overlapping leave was cancelled).
   if (previous.status === 'REJECTED') return { action: 'submit', generation: previous.generation + 1 };
-  // PENDING, SUBMITTED or an API error: re-send the same token. If the earlier call did
-  // create a time off, the API returns that same TimeOffId rather than a duplicate.
+  // The time off exists and its id is known: read its decision by id. Re-sending the create
+  // would depend on the API still remembering the ClientToken, which it does only for a
+  // limited time.
+  if (previous.timeOffId && ['PENDING', 'SUBMITTED', 'CANCELLED'].includes(previous.status)) {
+    return { action: 'read', entry: { ...previous, timeOffId: previous.timeOffId } };
+  }
+  // An API error before an id was returned: re-send the same token. If that earlier call did
+  // create a time off and the API still remembers the token, it returns the same TimeOffId.
   return { action: 'submit', generation: previous.generation };
 }

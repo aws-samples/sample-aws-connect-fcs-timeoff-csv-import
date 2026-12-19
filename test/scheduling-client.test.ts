@@ -60,11 +60,43 @@ describe('scheduling client', () => {
       .resolves({ Status: 'REJECTED', ValidationResults: [{ Code: 'CONFLICTING_TIME_OFF_REQUEST', Severity: 'ERROR' }] } as never);
     const timing = fakeTiming();
 
-    const decision = await fileAndAwaitDecision(api(), input, { deps: timing });
+    const decision = await fileAndAwaitDecision(api(), input, { deps: timing, poll: { delaysMs: [90_000, 30_000], budgetMs: 120_000 } });
 
     expect(decision).toEqual({ timeOffId: 'to-1', status: 'REJECTED', validationResults: [{ code: 'CONFLICTING_TIME_OFF_REQUEST', severity: 'ERROR' }] });
     expect(scheduling.commandCalls(GetTimeOffCommand)[0]!.args[0].input).toEqual({ InstanceId: input.instanceId, UserId: 'user-1', TimeOffId: 'to-1' });
-    expect(timing.sleeps).toEqual([500]);
+    // First read 90 s after the create (PENDING), the second 30 s later (decided).
+    expect(timing.sleeps).toEqual([90_000, 30_000]);
+  });
+
+  it('reports a created time off as SUBMITTED with its id when GetTimeOff keeps failing', async () => {
+    scheduling.on(CreateTimeOffCommand).resolves({ TimeOffId: 'to-1' });
+    scheduling.on(GetTimeOffCommand).rejects(serviceError('ThrottlingException', { RetryAfterSeconds: 1 }));
+    const decision = await fileAndAwaitDecision(api(), input, { deps: fakeTiming(), retry: { maxAttempts: 2, baseDelayMs: 100, maxDelayMs: 1_000, budgetMs: 5_000 } });
+    expect(decision).toEqual({ timeOffId: 'to-1', status: 'SUBMITTED', validationResults: [], readError: 'ThrottlingException' });
+  });
+
+  it('a failed CreateTimeOff still throws', async () => {
+    scheduling.on(CreateTimeOffCommand).rejects(serviceError('ValidationException'));
+    await expect(fileAndAwaitDecision(api(), input, { deps: fakeTiming() })).rejects.toThrow();
+  });
+
+  it('reads once by default, 90 s after the create', async () => {
+    scheduling.on(CreateTimeOffCommand).resolves({ TimeOffId: 'to-1' });
+    scheduling.on(GetTimeOffCommand).resolves({ Status: 'PENDING' } as never);
+    const timing = fakeTiming();
+    const decision = await fileAndAwaitDecision(api(), input, { deps: timing });
+    expect(decision.status).toBe('PENDING');
+    expect(scheduling.commandCalls(GetTimeOffCommand)).toHaveLength(1);
+    expect(timing.sleeps).toEqual([90_000]);
+  });
+
+  it('starts no read after the deadline and reports the time off SUBMITTED with its id', async () => {
+    scheduling.on(CreateTimeOffCommand).resolves({ TimeOffId: 'to-1' });
+    scheduling.on(GetTimeOffCommand).resolves({ Status: 'APPROVED' } as never);
+    const timing = fakeTiming();
+    const decision = await fileAndAwaitDecision(api(), input, { deps: timing, deadline: timing.now() - 1 });
+    expect(decision).toEqual({ timeOffId: 'to-1', status: 'SUBMITTED', validationResults: [], readError: 'LambdaTimeBudget' });
+    expect(scheduling.commandCalls(GetTimeOffCommand)).toHaveLength(0);
   });
 
   it('gives up polling at the budget and reports PENDING', async () => {

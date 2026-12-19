@@ -18,7 +18,7 @@ Metadata:
       - Label: { default: Analytics data lake (Athena) }
         Parameters: [DataLakeDatabaseName, DataLakeCatalogName, DataLakeSourceAccountId, DataLakeSourceDatabaseName, AthenaWorkGroupName, AthenaBytesScannedCutoff]
       - Label: { default: Import behaviour }
-        Parameters: [Concurrency, PollDecisions, EnableLedger, LedgerRetentionDays]
+        Parameters: [Concurrency, ApiRequestsPerSecond, PollDecisions, DecisionReadDelaySeconds, EnableLedger, LedgerRetentionDays]
       - Label: { default: Operations }
         Parameters: [EnableAlerts, AlertEmail, FileRetentionDays, LogRetentionDays]
 
@@ -83,19 +83,37 @@ Parameters:
     MinValue: 1
     MaxValue: 20
     Description: Rows filed in parallel per import run. Lower it if you see sustained throttling.
+  ApiRequestsPerSecond:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 50
+    Description: >-
+      Most CreateTimeOff calls, and most GetTimeOff calls, the importer sends per second. The
+      account quota for each is 2 per second and is shared with every other caller in the
+      account, so keep the default unless your quotas are higher.
   PollDecisions:
     Type: String
     Default: 'true'
     AllowedValues: ['true', 'false']
     Description: Read each decision back with GetTimeOff, so rejections and their ValidationResults codes are reported.
+  DecisionReadDelaySeconds:
+    Type: Number
+    Default: 90
+    MinValue: 0
+    MaxValue: 300
+    Description: >-
+      Seconds to wait after each CreateTimeOff before reading its decision with GetTimeOff.
+      Rows still PENDING are read once more after the last create. The reads run alongside
+      the creates, so this adds about one delay to the whole file, not one per row.
   EnableLedger:
     Type: String
     Default: 'true'
     AllowedValues: ['true', 'false']
     Description: >-
-      Create a DynamoDB audit and idempotency ledger. With it, re-uploading a file retries
-      only rows that are not yet approved. Without it, re-uploads are still duplicate-free
-      (ClientToken) but every row is sent again.
+      Create a DynamoDB audit and idempotency ledger. With it, re-uploading a file skips
+      approved rows and reads pending ones by id. Without it every row is sent again, and
+      only the ClientToken, which the API remembers for a limited time, prevents duplicates.
   LedgerRetentionDays:
     Type: Number
     Default: 400
@@ -418,14 +436,16 @@ Resources:
           DATA_LAKE_CATALOG: !Ref DataLakeCatalogName
           RULE_FAILURE_ACTION: !Ref RuleFailureAction
           CONCURRENCY: !Ref Concurrency
+          API_RATE_PER_SECOND: !Ref ApiRequestsPerSecond
           POLL_DECISIONS: !Ref PollDecisions
+          DECISION_READ_DELAY_SECONDS: !Ref DecisionReadDelaySeconds
           LEDGER_TABLE: !If [UseLedger, !Ref LedgerTable, '']
           LEDGER_RETENTION_DAYS: !Ref LedgerRetentionDays
           ALERT_TOPIC_ARN: !If [UseAlerts, !Ref AlertTopic, '']
           NODE_OPTIONS: --enable-source-maps
 
   # S3 invokes the function asynchronously. One retry covers a transient failure before the
-  # run starts; the run itself is idempotent, so a retry never duplicates time off.
+  # run starts; the ClientToken and the ledger make a retried run safe.
   ImporterInvokeConfig:
     Type: AWS::Lambda::EventInvokeConfig
     Properties:

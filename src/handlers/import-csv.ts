@@ -17,13 +17,21 @@ import { log } from '../lib/logger.js';
 import { createSnsNotifier, noNotifier } from '../lib/notifier.js';
 import { createS3ReportStore } from '../lib/reports.js';
 import { DEFAULT_RETRY, realDeps } from '../lib/retry.js';
-import { createSchedulingApi, DEFAULT_POLL, RULE_FAILURE_ACTIONS } from '../lib/scheduling-client.js';
+import { createSchedulingApi, readPolicy, RULE_FAILURE_ACTIONS, type PollPolicy } from '../lib/scheduling-client.js';
 
 const s3 = new S3Client({});
 const api = createSchedulingApi();
 
-// Leave time for in-flight rows to finish their retries and polls, then write the files.
-const SAFETY_MARGIN_MS = DEFAULT_RETRY.budgetMs + DEFAULT_POLL.budgetMs + 30_000;
+// Stop starting rows early enough for the last ones to finish: the last create's retries,
+// its decision read after the delay, rate-limit turns for the rows in
+// flight, and 30 s to write the files. Reads of earlier rows come due at the rate the
+// creates went out; re-reads of PENDING rows stop at their own deadline (importer.ts).
+export function safetyMarginMs(settings: Pick<ImportSettings, 'concurrency' | 'apiRatePerSecond' | 'poll'>): number {
+  const poll: PollPolicy = settings.poll ?? { delaysMs: [], budgetMs: 0 };
+  const callsPerRow = 1 + poll.delaysMs.length;
+  const queueMs = (settings.concurrency * callsPerRow * 1_000) / (settings.apiRatePerSecond ?? 2);
+  return DEFAULT_RETRY.budgetMs + poll.budgetMs + queueMs + 30_000;
+}
 
 export function readSettings(): { settings: ImportSettings; env: Record<string, string | undefined> } {
   const instanceId = requireEnv('INSTANCE_ID');
@@ -35,8 +43,9 @@ export function readSettings(): { settings: ImportSettings; env: Record<string, 
       instanceId,
       ruleFailureAction: enumEnv('RULE_FAILURE_ACTION', RULE_FAILURE_ACTIONS, 'REJECT'),
       concurrency: intEnv('CONCURRENCY', 5, { min: 1, max: 20 }),
-      poll: boolEnv('POLL_DECISIONS', true) ? DEFAULT_POLL : null,
+      poll: boolEnv('POLL_DECISIONS', true) ? readPolicy(intEnv('DECISION_READ_DELAY_SECONDS', 90, { min: 0, max: 300 }) * 1_000) : null,
       retry: DEFAULT_RETRY,
+      apiRatePerSecond: intEnv('API_RATE_PER_SECOND', 2, { min: 1, max: 50 }),
     },
     env: {
       bucket: requireEnv('IMPORT_BUCKET'),
@@ -76,7 +85,7 @@ export async function handler(event: S3Event, context: Context): Promise<RunSumm
       timing: realDeps,
       now: Date.now,
       remainingMs: () => context.getRemainingTimeInMillis(),
-      safetyMarginMs: SAFETY_MARGIN_MS,
+      safetyMarginMs: safetyMarginMs(settings),
     };
 
     // ExpectedBucketOwner: refuse to read or write if the bucket ever belongs to another account.

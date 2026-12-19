@@ -66,7 +66,18 @@ beforeEach(() => {
   for (const [k, v] of Object.entries(ENV)) process.env[k] = v;
 });
 afterEach(() => {
-  for (const k of [...Object.keys(ENV), 'POLL_DECISIONS', 'LEDGER_TABLE', 'ALERT_TOPIC_ARN']) delete process.env[k];
+  for (const k of [...Object.keys(ENV), 'POLL_DECISIONS', 'DECISION_READ_DELAY_SECONDS', 'LEDGER_TABLE', 'ALERT_TOPIC_ARN']) delete process.env[k];
+});
+
+describe('safety margin', () => {
+  it('covers retries, the delayed read and the rate-limit queue', async () => {
+    const { safetyMarginMs } = await import('../src/handlers/import-csv.js');
+    const { readPolicy } = await import('../src/lib/scheduling-client.js');
+    // 90 s retry budget + 90 s delay + 5 rows x 2 calls at 2/s (5 s) + 30 s.
+    expect(safetyMarginMs({ concurrency: 5, apiRatePerSecond: 2, poll: readPolicy(90_000) })).toBe(215_000);
+    // Reading off: retries + 5 creates at 2/s + 30 s.
+    expect(safetyMarginMs({ concurrency: 5, apiRatePerSecond: 2, poll: null })).toBe(122_500);
+  });
 });
 
 describe('import-csv handler', () => {
@@ -74,6 +85,8 @@ describe('import-csv handler', () => {
     const csv = `${HEADER}\nagent001,Vacation,2027-01-04T09:00:00Z,2027-01-04T17:00:00Z,Migrated,\nnobody,Vacation,2027-01-04T09:00:00Z,2027-01-04T17:00:00Z,,\n`;
     s3.on(GetObjectCommand).resolves({ Body: sdkStreamMixin(Readable.from([csv])) });
     s3.on(PutObjectCommand).resolves({});
+    // Real timers here: read the decision at once instead of after 90 s.
+    process.env.DECISION_READ_DELAY_SECONDS = '0';
     mockAthena();
     scheduling.on(CreateTimeOffCommand).resolves({ TimeOffId: 'to-1' });
     scheduling.on(GetTimeOffCommand).resolves({ TimeOffId: 'to-1', Status: 'APPROVED', ValidationResults: [] } as never);
@@ -117,7 +130,16 @@ describe('import-csv handler', () => {
     delete process.env.CONCURRENCY;
     const { settings } = readSettings();
     expect(settings).toMatchObject({ ruleFailureAction: 'REJECT', concurrency: 5 });
-    expect(settings.poll).not.toBeNull();
+    expect(settings.poll).toEqual({ delaysMs: [90_000], budgetMs: 90_000 });
+  });
+
+  it('reads DECISION_READ_DELAY_SECONDS', () => {
+    process.env.DECISION_READ_DELAY_SECONDS = '45';
+    try {
+      expect(readSettings().settings.poll).toEqual({ delaysMs: [45_000], budgetMs: 45_000 });
+    } finally {
+      delete process.env.DECISION_READ_DELAY_SECONDS;
+    }
   });
 
   it('decodes S3 event keys', () => {

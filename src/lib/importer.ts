@@ -4,8 +4,13 @@
  *   1. Build the two data lake lookup maps (two Athena queries, once).
  *   2. Stream rows through a bounded pool (default 5 in flight). Per row:
  *        validate -> resolve user + activity -> derive ClientToken -> consult the ledger ->
- *        CreateTimeOff (+ bounded GetTimeOff for the decision) -> record the outcome.
- *   3. Write the results manifest, the errors file (if any) and a JSON summary; alert.
+ *        CreateTimeOff -> record SUBMITTED with the TimeOffId -> free the slot.
+ *   3. Read each decision with GetTimeOff once its create is DecisionReadDelaySeconds old
+ *      (default 90 s) and record the outcome. The reads run alongside the creates on their
+ *      own quota, so a file takes about as long as its creates plus the delay.
+ *   4. Read the rows that were still PENDING once more, after every create, while time is
+ *      left. No read starts within 30 s of the Lambda timeout; unread rows keep their id.
+ *   5. Write the results manifest, the errors file (if any) and a JSON summary; alert.
  *
  * Every row ends in exactly one outcome and one line of the results manifest; failed and
  * rejected rows also get a line in the errors file with a code and reason. A row failure
@@ -21,10 +26,13 @@ import { log, metrics } from './logger.js';
 import type { Notifier } from './notifier.js';
 import { forEachBounded } from './pool.js';
 import { ERRORS_HEADER, LazyCsv, RESULTS_HEADER, type ReportStore } from './reports.js';
+import { createRateLimiter } from './rate-limiter.js';
 import { createThrottleGate, type RetryDeps, type RetryPolicy } from './retry.js';
 import {
   describeApiError,
-  fileAndAwaitDecision,
+  fileTimeOff,
+  readDecision,
+  type Decision,
   type PollPolicy,
   type RuleFailureAction,
   type SchedulingApi,
@@ -35,9 +43,11 @@ export interface ImportSettings {
   instanceId: string;
   ruleFailureAction: RuleFailureAction;
   concurrency: number;
-  /** null turns decision polling off (rows are reported SUBMITTED). */
+  /** When and how often to read each decision; null turns reading off (rows are reported SUBMITTED). */
   poll: PollPolicy | null;
   retry: RetryPolicy;
+  /** Client-side limit per operation (CreateTimeOff, GetTimeOff). The account quota is 2/s each. */
+  apiRatePerSecond?: number;
 }
 
 export interface ImportDeps {
@@ -116,6 +126,15 @@ export async function runImport(
   const seen = new Map<string, number>();
   // One brake for the whole run: a throttle on any row pauses new calls from every row.
   const gate = createThrottleGate(deps.timing);
+  // Stay under the per-account quotas from the first request, not only after throttling.
+  const rate = settings.apiRatePerSecond ?? 2;
+  const limits = { create: createRateLimiter(rate, 1, deps.timing), get: createRateLimiter(rate, 1, deps.timing) };
+  // Decision reads still waiting or in flight; the run waits for all of them before writing files.
+  const deferred: Promise<void>[] = [];
+  // Rows still PENDING at their first read, read again once every create is done.
+  const stragglers: (() => void)[] = [];
+  // No GetTimeOff starts after this, so the files are always written before the Lambda timeout.
+  const readDeadline = deps.timing.now() + deps.remainingMs() - 30_000;
   let fatal: string | undefined;
   let lookups: Lookups | undefined;
   let stoppedAtRow: number | undefined;
@@ -171,27 +190,11 @@ export async function runImport(
 
     const requestHash = baseToken(body);
     const plan = planRow(await deps.ledger.get(rowKey), requestHash);
-    if (plan.action === 'conflict') {
-      return fail(
-        row,
-        'CLIENT_TOKEN_REUSED',
-        `client_token was imported before (row ${plan.entry.rowNumber} of ${plan.entry.sourceKey}, status ${plan.entry.status}) with different agent, activity, times or description. To replace it, cancel the earlier time off in Connect if needed and use a new client_token.`,
-        undefined,
-        plan.entry.timeOffId,
-      );
-    }
-    if (plan.action === 'skip') {
-      counts.skipped++;
-      results.write([row.rowNumber, row.agent_username, row.timeoff_activity_name, row.start_time, row.end_time, row.client_token, plan.entry.timeOffId, plan.entry.status, plan.entry.codes, 'ALREADY_IMPORTED']);
-      return;
-    }
-
-    const clientToken = tokenForGeneration(rowKey, plan.generation);
-    const record = (status: string, timeOffId?: string, codes?: string) =>
+    const record = (generation: number, clientToken: string, status: string, timeOffId?: string, codes?: string) =>
       deps.ledger.put({
         rowKey,
         requestHash,
-        generation: plan.generation,
+        generation,
         clientToken,
         status,
         ...(timeOffId ? { timeOffId } : {}),
@@ -201,50 +204,120 @@ export async function runImport(
         updatedAt: new Date(deps.now()).toISOString(),
       });
 
-    let decision;
+    // Record and report a decision, whether it came from a new request or a read by id.
+    const settle = async (decision: Decision, generation: number, clientToken: string): Promise<void> => {
+      const codes = formatResults(decision.validationResults);
+      await record(generation, clientToken, decision.status, decision.timeOffId, codes);
+      switch (decision.status) {
+        case 'APPROVED':
+          counts.approved++;
+          break;
+        case 'REJECTED': {
+          // Carry the decisive code through: the ERROR-severity results are why it was rejected.
+          const decisive = decision.validationResults.filter((r) => r.severity === 'ERROR').map((r) => r.code);
+          const code = decisive.join(';') || decision.validationResults.map((r) => r.code).join(';') || 'REJECTED';
+          return fail(row, code, 'Connect rejected the time off request.', decision.validationResults, decision.timeOffId, 'REJECTED');
+        }
+        case 'CANCELLED':
+          // This row was imported before and someone has since cancelled the time off in
+          // Connect. A cancellation is a decision, so the importer does not silently
+          // re-create it; give the row a new client_token to file it again.
+          return fail(
+            row,
+            'TIME_OFF_CANCELLED',
+            'This row was imported before and the time off was cancelled in Connect. Set a new client_token to file it again.',
+            decision.validationResults,
+            decision.timeOffId,
+            'CANCELLED',
+          );
+        case 'PENDING':
+          counts.pending++;
+          break;
+        default:
+          counts.submitted++;
+      }
+      const note = decision.readError
+        ? `DECISION_NOT_READ: ${decision.readError}; upload again later to read the decision`
+        : decision.status === 'PENDING'
+          ? 'STILL_PENDING: upload again later to read the decision'
+          : '';
+      results.write([row.rowNumber, row.agent_username, row.timeoff_activity_name, row.start_time, row.end_time, row.client_token, decision.timeOffId, decision.status, codes, note]);
+    };
+
+    // Read the decision once the create is old enough, without holding a pool slot. A read
+    // that fails keeps the ledger status (`fallback`) or SUBMITTED, and the id, for the next run.
+    const readLater = (timeOffId: string, generation: number, clientToken: string, createdAt: number, fallback = 'SUBMITTED', last = false): void => {
+      const poll = settings.poll!;
+      const first = Math.max(0, createdAt + poll.delaysMs[0]! - deps.timing.now());
+      const ref = { instanceId: settings.instanceId, userId: body.userId, timeOffId };
+      const task = (async () => {
+        try {
+          const decision = await readDecision(deps.api, ref, {
+            retry: settings.retry,
+            poll: { delaysMs: [first, ...poll.delaysMs.slice(1)], budgetMs: poll.budgetMs },
+            deps: deps.timing,
+            gate,
+            limits,
+            deadline: readDeadline,
+          });
+          if (decision.status === 'PENDING' && !decision.readError && !last) {
+            // Connect is still deciding: give it until the end of the run, then read once more.
+            stragglers.push(() => readLater(timeOffId, generation, clientToken, Number.NEGATIVE_INFINITY, 'PENDING', true));
+            return;
+          }
+          await settle(decision.readError ? { ...decision, status: fallback } : decision, generation, clientToken);
+        } catch (error) {
+          const { code, reason } = describeApiError(error);
+          log.error('Row failed unexpectedly', { row: row.rowNumber, error: code });
+          fail(row, code, reason, [], timeOffId);
+        }
+      })();
+      deferred.push(task);
+    };
+
+    if (plan.action === 'conflict') {
+      return fail(
+        row,
+        'CLIENT_TOKEN_REUSED',
+        `client_token was imported before (row ${plan.entry.rowNumber} of ${plan.entry.sourceKey}, status ${plan.entry.status}) with different agent, activity, times or description. To replace it, cancel the earlier time off in Connect if needed and use a new client_token.`,
+        undefined,
+        plan.entry.timeOffId,
+      );
+    }
+    if (plan.action === 'read') {
+      // Known time off: read its decision by id instead of calling CreateTimeOff again.
+      if (!settings.poll) {
+        counts.submitted++;
+        results.write([row.rowNumber, row.agent_username, row.timeoff_activity_name, row.start_time, row.end_time, row.client_token, plan.entry.timeOffId, plan.entry.status, plan.entry.codes, 'ALREADY_SUBMITTED']);
+        return;
+      }
+      // Created by an earlier run, so it is read now rather than after the delay.
+      const { timeOffId, generation, clientToken, status } = plan.entry;
+      return readLater(timeOffId, generation, clientToken, Number.NEGATIVE_INFINITY, status);
+    }
+    if (plan.action === 'skip') {
+      counts.skipped++;
+      results.write([row.rowNumber, row.agent_username, row.timeoff_activity_name, row.start_time, row.end_time, row.client_token, plan.entry.timeOffId, plan.entry.status, plan.entry.codes, 'ALREADY_IMPORTED']);
+      return;
+    }
+
+    const clientToken = tokenForGeneration(rowKey, plan.generation);
+    let timeOffId: string;
     try {
       await gate.wait();
-      decision = await fileAndAwaitDecision(deps.api, { ...body, clientToken }, { retry: settings.retry, poll: settings.poll, deps: deps.timing, gate });
+      timeOffId = await fileTimeOff(deps.api, { ...body, clientToken }, { retry: settings.retry, deps: deps.timing, gate, limits });
     } catch (error) {
       const { code, reason } = describeApiError(error);
       if (code === 'AccessDeniedException') fatal ??= 'AccessDeniedException from connect-scheduling: check the importer role and the instance id.';
       log.warn('CreateTimeOff failed', { row: row.rowNumber, error: code });
-      await record('FAILED', undefined, code);
+      await record(plan.generation, clientToken, 'FAILED', undefined, code);
       return fail(row, code, reason);
     }
-
-    const codes = formatResults(decision.validationResults);
-    await record(decision.status, decision.timeOffId, codes);
-    switch (decision.status) {
-      case 'APPROVED':
-        counts.approved++;
-        break;
-      case 'REJECTED': {
-        // Carry the decisive code through: the ERROR-severity results are why it was rejected.
-        const decisive = decision.validationResults.filter((r) => r.severity === 'ERROR').map((r) => r.code);
-        const code = decisive.join(';') || decision.validationResults.map((r) => r.code).join(';') || 'REJECTED';
-        return fail(row, code, 'Connect rejected the time off request.', decision.validationResults, decision.timeOffId, 'REJECTED');
-      }
-      case 'CANCELLED':
-        // The ClientToken found an earlier import of this row that someone has since
-        // cancelled in Connect. A cancellation is a decision, so the importer does not
-        // silently re-create it; give the row a new client_token to file it again.
-        return fail(
-          row,
-          'TIME_OFF_CANCELLED',
-          'This row was imported before and the time off was cancelled in Connect. Set a new client_token to file it again.',
-          decision.validationResults,
-          decision.timeOffId,
-          'CANCELLED',
-        );
-      case 'PENDING':
-        counts.pending++;
-        break;
-      default:
-        counts.submitted++;
-    }
-    const note = decision.status === 'PENDING' ? 'STILL_PENDING: upload again later to read the decision' : '';
-    results.write([row.rowNumber, row.agent_username, row.timeoff_activity_name, row.start_time, row.end_time, row.client_token, decision.timeOffId, decision.status, codes, note]);
+    if (!settings.poll) return settle({ timeOffId, status: 'SUBMITTED', validationResults: [] }, plan.generation, clientToken);
+    // Record the id now: if the run ends before the read, the next run reads it by id.
+    const createdAt = deps.timing.now();
+    await record(plan.generation, clientToken, 'SUBMITTED', timeOffId);
+    readLater(timeOffId, plan.generation, clientToken, createdAt);
   };
 
   const shouldStop = () => {
@@ -268,6 +341,10 @@ export async function runImport(
     fatal = `${(error as Error).name}: ${(error as Error).message}`;
     log.error('Import run failed', { error: (error as Error).name });
   } finally {
+    // Every filed row gets its decision read (or reported unread) before the files close.
+    await Promise.allSettled(deferred);
+    for (const again of stragglers.splice(0)) again();
+    await Promise.allSettled(deferred);
     await Promise.all([results.close(), errors.close()]);
   }
 

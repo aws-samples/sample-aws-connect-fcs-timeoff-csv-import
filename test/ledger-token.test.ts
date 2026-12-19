@@ -35,6 +35,14 @@ describe('ledger plan', () => {
     for (const status of ['PENDING', 'SUBMITTED', 'FAILED', 'CANCELLED']) expect(planRow(entry(status, 2))).toEqual({ action: 'submit', generation: 2 });
   });
 
+  it('reads a known time off by id instead of creating it again', () => {
+    for (const status of ['PENDING', 'SUBMITTED', 'CANCELLED']) {
+      expect(planRow({ ...entry(status, 2), timeOffId: 'to-1' })).toMatchObject({ action: 'read', entry: { timeOffId: 'to-1', generation: 2 } });
+    }
+    // FAILED before an id came back: send the same token again.
+    expect(planRow(entry('FAILED', 2))).toEqual({ action: 'submit', generation: 2 });
+  });
+
   it('reports a reused client_token whose details changed, except after a rejection', () => {
     const was = (status: string) => ({ ...entry(status, 1), requestHash: 'old' });
     for (const status of ['APPROVED', 'PENDING', 'SUBMITTED', 'FAILED', 'CANCELLED']) expect(planRow(was(status), 'new')).toMatchObject({ action: 'conflict' });
